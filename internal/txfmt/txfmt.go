@@ -92,13 +92,18 @@ func Fee(e api.TxEvent, assets Assets) string {
 	return strings.Join(parts, ", ")
 }
 
-// GainLoss is the realised gain or loss across every leg, summed exactly, or
-// nil when no leg realised anything (a receive, a transfer) — shown as "—",
+// GainLoss is the realised gain or loss on what the event disposed of — its
+// primary outgoing legs, summed exactly, as the web's transaction tax info
+// does (client-core transaction-tax-info.ts). A fee leg's own disposal is
+// left out, so the figure matches the web's row. Nil when nothing was
+// disposed of at a gain or loss (a receive, a transfer) — shown as "—",
 // which is a different statement from "0.00".
 func GainLoss(e api.TxEvent) *string {
-	values := make([]*string, len(e.Legs))
-	for i, leg := range e.Legs {
-		values[i] = leg.GainLoss
+	var values []*string
+	for _, leg := range e.Legs {
+		if leg.Role == "primary" && leg.Direction == "out" {
+			values = append(values, leg.GainLoss)
+		}
 	}
 	return output.SumDecimals(values...)
 }

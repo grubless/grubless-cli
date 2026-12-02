@@ -1,8 +1,10 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/grubless/grubless-cli/internal/api"
 	"github.com/grubless/grubless-cli/internal/client"
@@ -59,7 +61,7 @@ func SourcesList(c *client.Client, s Scope) (int, error) {
 	}
 	columns = append(columns,
 		output.Column[sourceRow]{Header: "LABEL", Value: func(r sourceRow) string { return r.Label }},
-		output.Column[sourceRow]{Header: "ADAPTER", Value: func(r sourceRow) string { return r.AdapterKey }},
+		output.Column[sourceRow]{Header: "TYPE", Value: func(r sourceRow) string { return r.TypeLabel() }},
 		output.Column[sourceRow]{Header: "TXNS", Value: func(r sourceRow) string { return countString(r.TransactionCount) }, AlignRight: true},
 		output.Column[sourceRow]{Header: "SYNCED", Value: func(r sourceRow) string { return output.ShortDate(r.LastSyncedAt) }},
 		output.Column[sourceRow]{Header: "STATUS", Value: func(r sourceRow) string {
@@ -143,28 +145,43 @@ func SourcesSync(c *client.Client, o SyncOptions) (int, error) {
 		// Captured BEFORE triggering. See waitForActivity.
 		since := nowMs()
 
+		queued := []jsonv.Value{}
+		var failed []jsonv.Value
 		for _, src := range targets {
 			// skipPriceBackfill when firing several at once, so each sync
 			// doesn't run its own entity-wide backfill against the same
 			// rate-limited providers.
 			if err := c.Post("/sources/"+src.ID+"/sync", map[string]bool{"full": o.Full, "skipPriceBackfill": len(targets) > 1}); err != nil {
-				return 0, err
+				// One source refusing shouldn't leave the rest unsynced; a
+				// failure that would refuse them all still stops the run.
+				if !o.All || !perSourceFailure(err) {
+					return 0, err
+				}
+				reason := firstLine(err)
+				output.Note(output.Red("✗ " + src.Label + ": " + reason))
+				failed = append(failed, jsonv.Obj("id", src.ID, "label", src.Label, "error", reason))
+				worst = output.Failure
+				continue
 			}
 			suffix := ""
 			if o.Full {
 				suffix = " (full resync)"
 			}
 			output.Note(output.Dim("→") + " queued " + src.Label + suffix)
+			queued = append(queued, jsonv.Obj("id", src.ID, "label", src.Label))
 		}
 
-		queued := make([]jsonv.Value, len(targets))
-		for i, src := range targets {
-			queued[i] = jsonv.Obj("id", src.ID, "label", src.Label)
+		status := "queued"
+		if len(queued) == 0 {
+			status = "failed"
 		}
-		record := jsonv.Obj("entity", entityRef(entity), "queued", queued, "full", o.Full, "status", "queued")
+		record := jsonv.Obj("entity", entityRef(entity), "queued", queued, "full", o.Full, "status", status)
+		if failed != nil {
+			record.Set("failed", failed)
+		}
 		results = append(results, record)
 
-		if !o.Wait {
+		if !o.Wait || len(queued) == 0 {
 			continue
 		}
 		// Under --json the live progress lines are noise: a caller piping
@@ -191,6 +208,31 @@ func SourcesSync(c *client.Client, o SyncOptions) (int, error) {
 		output.JSON(pick(o.AllEntities, results))
 	}
 	return worst, nil
+}
+
+// perSourceFailure is whether an error is about the one source — a 400, a
+// server error — rather than about the token, the plan or the connection,
+// which would refuse every source after it too.
+func perSourceFailure(err error) bool {
+	var cli *output.CliError
+	if !errors.As(err, &cli) {
+		return false
+	}
+	if cli.ExitCode != output.Failure && cli.ExitCode != output.UsageError {
+		return false
+	}
+	return !strings.HasPrefix(cli.Message, "Could not reach ")
+}
+
+// firstLine is an error without the request it came from: "This source is
+// a file import…" rather than "POST /sources/… rejected:".
+func firstLine(err error) string {
+	lines := strings.Split(strings.TrimSpace(err.Error()), "\n")
+	text := strings.TrimSpace(lines[len(lines)-1])
+	if _, rest, ok := strings.Cut(text, "): "); ok {
+		return rest
+	}
+	return text
 }
 
 // pick is `allEntities ? all : (all[0] ?? null)` — the shape follows the
@@ -320,10 +362,11 @@ func Holdings(c *client.Client, s Scope) (int, error) {
 			}
 		}
 		output.Table(visible, []output.Column[api.Holding]{
-			{Header: "ASSET", Value: func(h api.Holding) string { return h.Symbol }, MaxWidth: 20},
+			{Header: "ASSET", Value: func(h api.Holding) string { return byGain(h.UnrealizedPL, h.Symbol) }, MaxWidth: 20},
 			{Header: "HELD IN", Value: func(h api.Holding) string { return output.HeldIn(h.Chain, h.SourceLabels(), 28) }},
 			{Header: "QUANTITY", Value: func(h api.Holding) string { return output.Qty(h.Quantity) }, AlignRight: true},
 			{Header: "VALUE", Value: func(h api.Holding) string { return output.Money(h.Value) }, AlignRight: true},
+			{Header: "UNREALISED", Value: unrealised, AlignRight: true},
 			// The reconciliation signal — the product's differentiator — does
 			// not belong hidden behind --json.
 			{Header: "", Value: func(h api.Holding) string {
@@ -347,6 +390,35 @@ func Holdings(c *client.Client, s Scope) (int, error) {
 		}
 	}
 	return output.Ok, nil
+}
+
+// unrealised is a holding's paper gain or loss with its share of cost —
+// "+1,234.56 (+25.0%)" — or "—" where the server declines to invent one.
+func unrealised(h api.Holding) string {
+	if h.UnrealizedPL == nil {
+		return output.Dim("—")
+	}
+	text := output.Signed(h.UnrealizedPL)
+	if pct := output.Percent(h.UnrealizedPL, h.CostBasis); pct != "" {
+		text += " (" + pct + ")"
+	}
+	return byGain(h.UnrealizedPL, text)
+}
+
+// byGain paints text green for a gain and red for a loss, as the TUI's
+// Holdings tab does; zero and unknown stay plain.
+func byGain(gain *string, text string) string {
+	if gain == nil {
+		return text
+	}
+	v := strings.TrimSpace(*gain)
+	switch {
+	case strings.HasPrefix(v, "-") && strings.Trim(v, "-0.") != "":
+		return output.Red(text)
+	case !strings.HasPrefix(v, "-") && strings.Trim(v, "+0.") != "":
+		return output.Green(text)
+	}
+	return text
 }
 
 // TimeoutMs converts --timeout minutes, or the default.

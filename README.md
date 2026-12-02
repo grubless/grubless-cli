@@ -241,7 +241,10 @@ grubless entities list --json
 ### holdings
 
 Current positions: asset, where it's held (its chain, or for an exchange
-balance, the source), quantity and value. A position whose quantity
+balance, the source), quantity, value, and unrealised gain or loss with its
+percentage of cost basis. The asset is green in gain and red at a loss on a
+colour terminal. Unrealised shows `—` where there's no honest figure: an
+unpriced asset, a liability, a live DeFi position. A position whose quantity
 disagrees with what the source itself reports is flagged `mismatch`. Spam
 tokens are left out of the table; `--json` includes everything.
 
@@ -310,7 +313,10 @@ grubless warnings --entity acme --fail-on-blocking     # exit 4 if anything is b
 
 An entity's transactions, newest first: date and time (UTC), type, what went
 out and came in, fees, realised gain or loss, source and tags. A `*` after
-the type marks one categorised by hand.
+the type marks one categorised by hand. The gain or loss is the web's figure:
+what the disposed assets realised, before any CGT discount, not counting the
+small disposal a crypto fee makes (that's still on the fee's own leg, in the
+TUI's detail view and in `--json`).
 
 ```bash
 grubless transactions --entity acme
@@ -341,6 +347,16 @@ grubless sources sync --entity acme --all --wait         # sync every enabled so
 grubless sources sync --entity acme --source Kraken --full
 grubless import trades.csv --entity acme --source <source-id> --wait
 ```
+
+`sources list` shows each source's type as the web app names it ("Solana
+wallet", "Kraken"), from the server's `adapterLabel`; a server that doesn't
+send it shows the adapter's key instead.
+
+`sources sync --all` queues every enabled source except file imports, which
+have nothing to fetch. If the server refuses one, the rest are still queued:
+each refusal is named on stderr (and listed under `failed` with `--json`) and
+the exit code is 1. A rejected token or a "paid plan required" answer stops
+the run, since it would refuse every source.
 
 `sources sync` and `import` queue the work and return straight away. With
 `--wait` they block until it finishes, printing the server's own progress as
