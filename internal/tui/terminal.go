@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -38,21 +39,53 @@ const (
 	yellow       = esc + "[33m"
 	cyan         = esc + "[36m"
 	clearLine    = esc + "[2K"
+	// Mouse reporting: button presses and the wheel (1000), sent in the SGR
+	// encoding (1006), which has no 223-column limit and says press from
+	// release.
+	mouseOn  = esc + "[?1000h" + esc + "[?1006h"
+	mouseOff = esc + "[?1006l" + esc + "[?1000l"
 )
 
 func moveTo(row, col int) string { return fmt.Sprintf("%s[%d;%dH", esc, row, col) }
 
-// Key is one decoded keypress.
+// Key is one decoded keypress — or a mouse event, named "click",
+// "wheelup" or "wheeldown", at screen column X and row Y (both from 1).
+// Row is the list row a "select" key picks; see Click.
 type Key struct {
 	Name string
 	Ctrl bool
+	X, Y int
+	Row  int
 }
 
 var (
 	csiTerminator = regexp.MustCompile(`^\x1b\[[0-9;]*([~a-zA-Z])`)
 	csiNumeric    = regexp.MustCompile(`^\x1b\[(\d+)~`)
 	ansiEscape    = regexp.MustCompile(`\x1b\[[0-9;?]*[a-zA-Z]`)
+	sgrMouse      = regexp.MustCompile(`^\x1b\[<(\d+);(\d+);(\d+)([Mm])`)
 )
+
+// mouseKey is an SGR mouse report as a Key, or false for one nothing acts
+// on (a release, a drag, another button) — consumed either way.
+func mouseKey(m []string) (Key, bool) {
+	button, _ := strconv.Atoi(m[1])
+	x, _ := strconv.Atoi(m[2])
+	y, _ := strconv.Atoi(m[3])
+	if m[4] != "M" {
+		return Key{}, false
+	}
+	switch {
+	case button&64 != 0:
+		if button&1 != 0 {
+			return Key{Name: "wheeldown", X: x, Y: y}, true
+		}
+		return Key{Name: "wheelup", X: x, Y: y}, true
+	// The left button, pressed, not dragging and with no modifier held.
+	case button == 0:
+		return Key{Name: "click", X: x, Y: y}, true
+	}
+	return Key{}, false
+}
 
 var arrowKeys = map[byte]string{'A': "up", 'B': "down", 'C': "right", 'D': "left", 'H': "home", 'F': "end"}
 
@@ -67,6 +100,16 @@ func DecodeKeys(chunk string) []Key {
 	var keys []Key
 	for i := 0; i < len(chunk); {
 		rest := chunk[i:]
+
+		// Before the generic CSI handling, whose terminator pattern doesn't
+		// allow the "<" and would spell the report out as keys.
+		if m := sgrMouse.FindStringSubmatch(rest); m != nil {
+			if key, ok := mouseKey(m); ok {
+				keys = append(keys, key)
+			}
+			i += len(m[0])
+			continue
+		}
 
 		if strings.HasPrefix(rest, esc+"[") || strings.HasPrefix(rest, esc+"O") {
 			if len(rest) > 2 {
@@ -171,6 +214,7 @@ type Terminal struct {
 	in, out       *os.File
 	saved         *term.State
 	closed        bool
+	mouse         bool
 	previousFrame []string
 	// base is the theme's background and text colour, applied before each
 	// row is cleared so the clear paints the whole row in it. Empty for the
@@ -198,7 +242,9 @@ func (t *Terminal) Height() int {
 	return max(h, 6)
 }
 
-// Open enters raw mode and the alternate screen.
+// Open enters raw mode and the alternate screen, with mouse reporting on
+// unless GRUBLESS_MOUSE=0 — which gives the terminal's own text selection
+// back (most terminals also allow it with Shift held while mouse is on).
 //
 // x/term's raw mode also turns off output post-processing, which Node's
 // doesn't. Nothing here relies on it: every line is placed with an explicit
@@ -212,6 +258,10 @@ func (t *Terminal) Open(base string) error {
 		return err
 	}
 	t.saved = state
+	if os.Getenv("GRUBLESS_MOUSE") != "0" {
+		t.mouse = true
+		t.out.WriteString(mouseOn)
+	}
 	return nil
 }
 
@@ -222,6 +272,11 @@ func (t *Terminal) Close() {
 		return
 	}
 	t.closed = true
+	if t.mouse {
+		// First: a shell left with mouse reporting on fills with escapes
+		// at every click.
+		t.out.WriteString(mouseOff)
+	}
 	if t.saved != nil {
 		_ = term.Restore(int(t.in.Fd()), t.saved)
 	}

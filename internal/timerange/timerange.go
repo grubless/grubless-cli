@@ -74,3 +74,20 @@ func Filter[T any](points []T, date func(T) string, r Key, fyStartMonth int, now
 	}
 	return out
 }
+
+// Opening is the last point before a range's window — what the window opened
+// with — or nil for all time or when history starts inside the window.
+func Opening[T any](points []T, date func(T) string, r Key, fyStartMonth int, now time.Time) *T {
+	start, ok := StartDate(r, fyStartMonth, now)
+	if !ok {
+		return nil
+	}
+	cutoff := start.Format("2006-01-02")
+	var last *T
+	for i := range points {
+		if date(points[i]) < cutoff {
+			last = &points[i]
+		}
+	}
+	return last
+}

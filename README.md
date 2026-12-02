@@ -70,7 +70,41 @@ Or install it with Go 1.26+:
 go install github.com/grubless/grubless-cli/cmd/grubless@latest
 ```
 
-To build from a checkout, see [Development](#development).
+### Build and install from source
+
+You need Go 1.26 or newer and git.
+
+```bash
+git clone https://github.com/grubless/grubless-cli.git
+cd grubless-cli
+
+# Build ./grubless, stamped with the latest release tag's version
+version=$(git describe --tags --abbrev=0 | sed 's/^v//')
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags="-s -w -X github.com/grubless/grubless-cli/internal/client.Version=$version" \
+  -o grubless ./cmd/grubless
+
+# Put it on your PATH
+sudo install -m 755 grubless /usr/local/bin/grubless     # or: install -m 755 grubless ~/.local/bin/grubless
+grubless --version
+```
+
+Stamping the version matters. The server compares it with the oldest CLI it
+supports, and an unstamped build reports `0.1.0`, so it may print an
+upgrade warning on every command. These are the same flags the release
+workflow uses.
+
+To skip the copy step, `go install` builds the binary straight into
+`$(go env GOPATH)/bin` (usually `~/go/bin`; make sure that's on your `PATH`):
+
+```bash
+go install -trimpath \
+  -ldflags="-s -w -X github.com/grubless/grubless-cli/internal/client.Version=$version" \
+  ./cmd/grubless
+```
+
+On Windows, build with `-o grubless.exe` and put it in any folder on your
+`PATH`.
 
 ## Quick start
 
@@ -107,11 +141,11 @@ Pick an entity, then move between six tabs:
 
 | Tab | What it shows |
 |---|---|
-| **1 Overview** | The portfolio chart (value, income and unrealised gain over time), the activity breakdown by category, and cards for connected sources, transaction count, last sync and price coverage. `[` `]` change the time range. |
-| **2 Holdings** | Current positions, where each is held, quantity and value, with reconciliation mismatches flagged. Spam tokens are hidden. |
+| **1 Overview** | The portfolio chart (value, cumulative income, net deposits, what's owed, and unrealised gain over time), the activity breakdown by category, and cards for connected sources, transaction count, last sync and price coverage. `[` `]` change the time range; `i` counts fiat cash in or out. |
+| **2 Holdings** | Current positions, where each is held, quantity, value and unrealised gain or loss (with its percentage of cost basis on a wide terminal), each asset green in gain and red at a loss. Reconciliation mismatches are flagged. Spam tokens are hidden. |
 | **3 Warnings** | The blocking issues: disposals with no cost basis, and uncategorised transfers. |
 | **4 Tax** | The tax position for each financial year. |
-| **5 Sources** | Each connected source, its transaction count, when it last synced, and its status. |
+| **5 Sources** | Each connected source, its type, its transaction count, when it last synced, and its status, with a spinning marker on each source while it syncs. |
 | **6 Transactions** | Every transaction, newest first, loading more as you scroll. **⏎** opens one with all of its legs. **f** filters. |
 
 **Keys**
@@ -123,6 +157,8 @@ Pick an entity, then move between six tabs:
 | `⏎` | open the selected entity, or the selected transaction |
 | `↹` / `← →` / `h l`, or `1`–`6` | switch tab |
 | `[` `]` | narrow / widen the chart's time range |
+| `i` | count fiat cash in the chart, or leave it out (out by default) |
+| click | a tab, a chart range, the fiat switch, or a row; click a selected row again to open it. The wheel scrolls. |
 | `f` or `/` | filter transactions |
 | `r` | reload the entity |
 | `s` | sync every enabled source, and watch its progress |
@@ -143,6 +179,11 @@ and remembers the choice; `GRUBLESS_THEME=cypher` or `terminal` overrides it.
 With `NO_COLOR` set, or on a terminal with fewer than 256 colours, the default
 is Terminal.
 
+**Mouse.** Clicking and scrolling work in any terminal that reports the
+mouse, which is nearly all of them. While the TUI has the mouse, hold
+**Shift** to select text the usual way, or set `GRUBLESS_MOUSE=0` to leave
+the mouse to the terminal altogether.
+
 The TUI needs a terminal. Run it in a pipe or a script and it says so and
 exits, rather than writing escape codes into your output.
 
@@ -155,7 +196,7 @@ grubless auth login|logout|whoami
 grubless entities list
 
 grubless holdings      --entity <id|name>
-grubless portfolio     --entity <id|name> [--range 24h|1w|1m|3m|6m|1y|fy|all]
+grubless portfolio     --entity <id|name> [--range 24h|1w|1m|3m|6m|1y|fy|all] [--include-fiat]
 grubless tax-summary   --entity <id|name> [--year 2025]
 grubless warnings      --entity <id|name> [--fail-on-blocking]
 grubless transactions  --entity <id|name> [filters] [--limit n|all]
@@ -200,7 +241,10 @@ grubless entities list --json
 ### holdings
 
 Current positions: asset, where it's held (its chain, or for an exchange
-balance, the source), quantity and value. A position whose quantity
+balance, the source), quantity, value, and unrealised gain or loss with its
+percentage of cost basis. The asset is green in gain and red at a loss on a
+colour terminal. Unrealised shows `—` where there's no honest figure: an
+unpriced asset, a liability, a live DeFi position. A position whose quantity
 disagrees with what the source itself reports is flagged `mismatch`. Spam
 tokens are left out of the table; `--json` includes everything.
 
@@ -211,12 +255,25 @@ grubless holdings --all-entities
 
 ### portfolio
 
-Value, cumulative income and unrealised gain over time, drawn in braille:
+The same chart as the web dashboard, drawn in braille: portfolio value,
+cumulative income, net deposits (dashed), what's owed, and unrealised gain
+over time.
 
 ```bash
 grubless portfolio --entity acme --range 1y
+grubless portfolio --entity acme --include-fiat
 grubless portfolio --entity acme --json | jq '.points[-1]'
 ```
+
+As on the web:
+- Value has what's owed taken off.
+- Fiat cash (bank balances, exchange cash) is left out unless you pass
+  `--include-fiat`.
+- The headline shows how far value is ahead of or behind net deposits.
+- Over a range, net deposits start at what the portfolio was worth when the
+  range opened, and income starts at zero.
+
+`--json` is unaffected: it passes the server's points through as they are.
 
 `--range` is `24h`, `1w`, `1m`, `3m`, `6m`, `1y`, `fy` (this financial year)
 or `all`. The command defaults to `all` — a pipe gets everything unless told
@@ -256,7 +313,10 @@ grubless warnings --entity acme --fail-on-blocking     # exit 4 if anything is b
 
 An entity's transactions, newest first: date and time (UTC), type, what went
 out and came in, fees, realised gain or loss, source and tags. A `*` after
-the type marks one categorised by hand.
+the type marks one categorised by hand. The gain or loss is the web's figure:
+what the disposed assets realised, before any CGT discount, not counting the
+small disposal a crypto fee makes (that's still on the fee's own leg, in the
+TUI's detail view and in `--json`).
 
 ```bash
 grubless transactions --entity acme
@@ -287,6 +347,16 @@ grubless sources sync --entity acme --all --wait         # sync every enabled so
 grubless sources sync --entity acme --source Kraken --full
 grubless import trades.csv --entity acme --source <source-id> --wait
 ```
+
+`sources list` shows each source's type as the web app names it ("Solana
+wallet", "Kraken"), from the server's `adapterLabel`; a server that doesn't
+send it shows the adapter's key instead.
+
+`sources sync --all` queues every enabled source except file imports, which
+have nothing to fetch. If the server refuses one, the rest are still queued:
+each refusal is named on stderr (and listed under `failed` with `--json`) and
+the exit code is 1. A rejected token or a "paid plan required" answer stops
+the run, since it would refuse every source.
 
 `sources sync` and `import` queue the work and return straight away. With
 `--wait` they block until it finishes, printing the server's own progress as
@@ -452,6 +522,7 @@ break a nightly job.
 | `GRUBLESS_TOKEN` | API token; wins over anything stored |
 | `GRUBLESS_API_URL` | API endpoint |
 | `GRUBLESS_THEME` | TUI theme: `cypher` (the default) or `terminal` |
+| `GRUBLESS_MOUSE` | `0` turns off the TUI's mouse support, leaving text selection to the terminal |
 | `NO_COLOR` | Disable colour |
 
 ---
@@ -461,7 +532,8 @@ break a nightly job.
 ```bash
 go test ./...              # everything, including the scenario and TUI tests
 go test -short ./...       # without the --wait scenarios and the TUI session
-go build ./cmd/grubless
+go build ./cmd/grubless    # a quick unstamped build; see Install for a full one
+go run ./cmd/grubless      # run from the checkout without installing
 ```
 
 ### What this repo is
@@ -547,9 +619,6 @@ Known issues carried over from the TypeScript build:
 - `auth whoami --api-url X` queries X but reports the configured URL.
 - **End** on a TUI tab sets the entity picker's position from that tab's
   last row, so back on the picker **Enter** can open nothing.
-- The TUI's sync watcher treats "queued" as finished, and watches every
-  activity row rather than the ones it started, so a stale "running" job
-  keeps it polling.
 - `--out` folder names drop every non-ASCII letter ("Société" becomes
   `Soci-t`).
 

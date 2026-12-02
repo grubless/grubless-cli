@@ -99,3 +99,49 @@ func CategoryLabel(key string) string {
 	}
 	return strings.ReplaceAll(key, "_", " ")
 }
+
+// categoryGroups are each category's taxonomy group, from the same file in
+// the main repo. The web colours a category's badge by its group
+// (apps/web/lib/category-style.ts); the TUI's Transactions tab does the same.
+var categoryGroups = map[string]string{
+	"buy": "common", "sell": "common", "cross_chain_buy": "common", "cross_chain_sell": "common",
+	"send": "common", "receive": "common", "transfer": "common",
+
+	"failed_in": "ignored", "failed_out": "ignored", "ignore_in": "ignored", "ignore_out": "ignored",
+	"spam": "ignored", "dust_in": "ignored", "dust_out": "ignored",
+
+	"collateral_withdrawal": "defi_in", "remove_liquidity": "defi_in", "receive_receipt_token": "defi_in",
+	"staking_reward": "defi_in", "voting_reward": "defi_in", "staking_withdrawal": "defi_in",
+	"instant_unstake": "defi_in", "staking_deactivation": "defi_in", "staking_split": "defi_in",
+	"staking_merge": "defi_in",
+
+	"collateral_deposit": "defi_out", "add_liquidity": "defi_out", "send_receipt_token": "defi_out",
+	"staking_deposit": "defi_out", "liquidation": "defi_out",
+
+	"loan": "other_in", "equity_vest": "other_in", "equity_exercise": "other_in", "fund_tax_statement": "other_in",
+	"fiat_deposit": "other_in", "airdrop": "other_in", "chain_split": "other_in", "gift": "other_in",
+	"sales": "other_in", "salary": "other_in", "super_contribution_received": "other_in", "income": "other_in",
+	"interest": "other_in", "mining": "other_in", "mint": "other_in", "loan_repayment_received": "other_in",
+	"rebate": "other_in", "royalties": "other_in",
+
+	"loan_repayment": "outgoing", "loan_made": "outgoing", "fiat_withdrawal": "outgoing", "burn": "outgoing",
+	"lost": "outgoing", "outgoing_gift": "outgoing", "personal_use": "outgoing", "stolen": "outgoing",
+
+	"card_purchase": "banking", "credit_purchase": "banking", "bill_payment": "banking", "bank_fee": "banking",
+	"atm_withdrawal": "banking", "refund": "banking",
+
+	"approval": "expense", "expense": "expense", "fee": "expense", "staking_activation": "expense",
+	"wages": "expense", "super_contribution": "expense", "invoice_payment": "expense",
+
+	"decrease_position": "derivatives_in", "receive_position_token": "derivatives_in", "realized_profit": "derivatives_in",
+
+	"increase_position": "derivatives_out", "send_position_token": "derivatives_out", "realized_loss": "derivatives_out",
+	"margin_fee": "derivatives_out",
+
+	"incoming": "other", "outgoing": "other", "unknown": "other", "trade": "other", "wrapped_tokens": "other",
+	"reflection_tokens": "other", "rebase_tokens": "other", "cross_chain_trade": "other",
+}
+
+// CategoryGroup is a category's taxonomy group, or "" for a category this
+// list doesn't know yet.
+func CategoryGroup(key string) string { return categoryGroups[key] }

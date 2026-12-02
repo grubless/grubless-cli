@@ -30,10 +30,13 @@ type Entity struct {
 }
 
 type Source struct {
-	ID           string  `json:"id"`
-	EntityID     string  `json:"entityId"`
-	SourceType   string  `json:"sourceType"`
-	AdapterKey   string  `json:"adapterKey"`
+	ID         string `json:"id"`
+	EntityID   string `json:"entityId"`
+	SourceType string `json:"sourceType"`
+	AdapterKey string `json:"adapterKey"`
+	// The source type as a person reads it ("Solana wallet"); empty from a
+	// server older than the field.
+	AdapterLabel string  `json:"adapterLabel"`
 	Label        string  `json:"label"`
 	LastSyncedAt *string `json:"lastSyncedAt"`
 	SyncStatus   string  `json:"syncStatus"`
@@ -43,6 +46,20 @@ type Source struct {
 	// does in the TS, rather than a confident 0.
 	TransactionCount *float64 `json:"transactionCount"`
 }
+
+// TypeLabel is the source type's name, or its key from an older server.
+func (s Source) TypeLabel() string {
+	if s.AdapterLabel != "" {
+		return s.AdapterLabel
+	}
+	return s.AdapterKey
+}
+
+// Syncable is whether "sync everything" includes this source: enabled, and
+// not an uploaded file, which has nothing to fetch — the server answers a
+// sync of one with a 400. The same test as the server's own sync-quick
+// route (apps/api/src/routes/sources/sync.ts).
+func (s Source) Syncable() bool { return s.SyncEnabled && s.SourceType != "csv_import" }
 
 type EntityActivity struct {
 	ID        string  `json:"id"`
@@ -64,14 +81,19 @@ type HoldingSource struct {
 }
 
 type Holding struct {
-	AssetID     string          `json:"assetId"`
-	Symbol      string          `json:"symbol"`
-	Chain       *string         `json:"chain"`
-	Quantity    *string         `json:"quantity"`
-	Value       *string         `json:"value"`
-	HasMismatch bool            `json:"hasMismatch"`
-	IsSpam      bool            `json:"isSpam"`
-	Sources     []HoldingSource `json:"sources"`
+	AssetID  string  `json:"assetId"`
+	Symbol   string  `json:"symbol"`
+	Chain    *string `json:"chain"`
+	Quantity *string `json:"quantity"`
+	Value    *string `json:"value"`
+	// What the still-held quantity cost, and value's paper gain or loss
+	// against it. Nil where it would be invented: an unpriced asset, a
+	// liability, a live DeFi position.
+	CostBasis    *string         `json:"costBasis"`
+	UnrealizedPL *string         `json:"unrealizedPL"`
+	HasMismatch  bool            `json:"hasMismatch"`
+	IsSpam       bool            `json:"isSpam"`
+	Sources      []HoldingSource `json:"sources"`
 }
 
 // SourceLabels is `holding.sources?.map(s => s.label) ?? []`.
@@ -103,6 +125,16 @@ type PortfolioHistoryPoint struct {
 	Value            *string `json:"value"`
 	CumulativeIncome *string `json:"cumulativeIncome"`
 	UnrealizedPL     *string `json:"unrealizedPL"`
+	// Owed on this day, positive. `value` is sent before it's taken off.
+	Liabilities *string `json:"liabilities"`
+	// Cumulative value put in less taken out: the line to read value against.
+	NetContributed *string `json:"netContributed"`
+	// How much of value is fiat cash, and of liabilities is fiat; nil on a
+	// response cached before the split existed.
+	FiatValue *string `json:"fiatValue"`
+	FiatOwed  *string `json:"fiatOwed"`
+	// Net deposits with fiat treated as outside the portfolio.
+	NetContributedExFiat *string `json:"netContributedExFiat"`
 }
 
 type TaxYearSummary struct {

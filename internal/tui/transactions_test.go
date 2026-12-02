@@ -17,8 +17,9 @@ func txEvents(n int) []api.TxEvent {
 		out[i] = api.TxEvent{
 			ID: fmt.Sprintf("%08d-0000-0000-0000-000000000000", i), EventType: "trade", Ts: "2026-09-29T01:30:57.000Z",
 			Legs: []api.TxLeg{
-				// Made-up figures. The fee leg's tiny gain is there so the
-				// total (+37,575.01) differs from the primary leg's (+37,575.00).
+				// Made-up figures. The fee leg's tiny gain is there so counting
+				// it (+37,575.01) would differ from the web's figure, which is
+				// the primary outgoing leg's alone (+37,575.00).
 				{AssetID: "sol", Direction: "out", Role: "primary", Amount: s("1250.5"), Value: s("187575.00"), Proceeds: s("187575.00"), CostBasis: s("150000.00"), GainLoss: s("37575.004")},
 				{AssetID: "usdc", Direction: "in", Role: "primary", Amount: s("187000.5"), Value: s("187000.50")},
 				{AssetID: "sol", Direction: "out", Role: "fee", Amount: s("0.000012345"), GainLoss: s("0.002")},
@@ -48,7 +49,7 @@ func TestTransactionsTab(t *testing.T) {
 		t.Errorf("RowCount = %d", RowCount(st))
 	}
 	out := text(st, 160, 24)
-	for _, want := range []string{"6 Transactions", "DATE (UTC)", "2026-09-29 01:30", "1,250.5 SOL", "187,000.5 USDC", "+37,575.01", "3 rows"} {
+	for _, want := range []string{"6 Transactions", "DATE (UTC)", "2026-09-29 01:30", "1,250.5 SOL", "187,000.5 USDC", "+37,575.00", "3 rows"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("tab should show %q", want)
 		}
@@ -80,9 +81,9 @@ func TestTransactionDetail(t *testing.T) {
 			t.Errorf("detail should show %q", want)
 		}
 	}
-	// The total is the exact sum of both legs' gains, not either one.
-	if !strings.Contains(out, "Gain/loss      +37,575.01") {
-		t.Error("detail gain/loss should be the summed legs")
+	// The total is what the web shows: the primary outgoing legs, not the fee.
+	if !strings.Contains(out, "Gain/loss      +37,575.00") || strings.Contains(out, "37,575.01") {
+		t.Error("detail gain/loss should leave out the fee leg's gain")
 	}
 
 	// Up and down move between transactions without closing.
@@ -146,5 +147,27 @@ func TestTransactionsPageIn(t *testing.T) {
 	open.Cursor, open.Detail = 95, true
 	if _, action := Reduce(open, key("j"), 10); action != ActLoadMore {
 		t.Error("stepping through details should load more too")
+	}
+}
+
+func TestTransactionRowColours(t *testing.T) {
+	for _, theme := range Themes {
+		st := onTransactions(4, false)
+		st.Theme = theme
+		st.Data.Transactions[0].EventType = "staking_reward" // defi_in: aqua
+		st.Data.Transactions[1].EventType = "spam"           // ignored: muted
+		st.Data.Transactions[2].EventType = "card_purchase"  // banking: yellow
+		st.Data.Transactions[3].Legs[0].GainLoss = s("-12.5")
+		st.Data.Transactions[3].Legs[2].GainLoss = nil
+		p := paletteOf(st)
+		_, body := transactionsTab(st)
+		for i, want := range []string{p.cat[1] + "staking_reward", p.dim + "spam", p.cat[2] + "card_purchase", p.cat[4] + "trade"} {
+			if !strings.Contains(body[i], want) {
+				t.Errorf("%s: row %d's type should be coloured as the web's badge: %q", theme, i, body[i])
+			}
+		}
+		if !strings.Contains(body[0], p.green) || !strings.Contains(body[3], p.red) {
+			t.Errorf("%s: a gain should be green and a loss red", theme)
+		}
 	}
 }

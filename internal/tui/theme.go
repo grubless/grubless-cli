@@ -106,8 +106,8 @@ type palette struct {
 	reset string
 
 	bold, dim, red, green, yellow, cyan string
-	// The three dashboard figures match their lines on the chart.
-	value, income, pnl string
+	// The dashboard figures match their lines on the chart.
+	value, income, pnl, net, owed string
 
 	chart chart.Palette
 
@@ -139,7 +139,7 @@ func paletteFor(theme string, trueColour bool) palette {
 	if theme != ThemeCypher {
 		p := palette{
 			reset: reset, bold: bold, dim: dim, red: red, green: green, yellow: yellow, cyan: cyan,
-			value: cyan, income: green, pnl: yellow,
+			value: cyan, income: green, pnl: yellow, net: yellow, owed: red,
 			chart: chart.TerminalPalette,
 		}
 		p.selected = func(s string) string { return reverse + s + reset }
@@ -184,8 +184,12 @@ func paletteFor(theme string, trueColour bool) palette {
 		value:  fg(cypherPrimary),
 		income: fg(cypherCatAqua),
 		pnl:    fg(cypherCatYellow),
+		// The web's net-deposits line is --cat-yellow, dashed, and its owed
+		// line --destructive.
+		net:  fg(cypherCatYellow),
+		owed: fg(cypherDestructive),
 	}
-	p.chart = chart.Palette{Value: p.value, Income: p.income, Pnl: p.pnl, Label: p.dim, Baseline: fg(cypherBorder), Reset: r}
+	p.chart = chart.Palette{Value: p.value, Income: p.income, Pnl: p.pnl, Net: p.net, Owed: p.owed, Label: p.dim, Baseline: fg(cypherBorder), Reset: r}
 
 	// Cards as the web's: square, the card surface a shade off the page,
 	// and the hard pixel shadow.
