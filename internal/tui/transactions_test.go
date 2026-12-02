@@ -148,3 +148,25 @@ func TestTransactionsPageIn(t *testing.T) {
 		t.Error("stepping through details should load more too")
 	}
 }
+
+func TestTransactionRowColours(t *testing.T) {
+	for _, theme := range Themes {
+		st := onTransactions(4, false)
+		st.Theme = theme
+		st.Data.Transactions[0].EventType = "staking_reward" // defi_in: aqua
+		st.Data.Transactions[1].EventType = "spam"           // ignored: muted
+		st.Data.Transactions[2].EventType = "card_purchase"  // banking: yellow
+		st.Data.Transactions[3].Legs[0].GainLoss = s("-12.5")
+		st.Data.Transactions[3].Legs[2].GainLoss = nil
+		p := paletteOf(st)
+		_, body := transactionsTab(st)
+		for i, want := range []string{p.cat[1] + "staking_reward", p.dim + "spam", p.cat[2] + "card_purchase", p.cat[4] + "trade"} {
+			if !strings.Contains(body[i], want) {
+				t.Errorf("%s: row %d's type should be coloured as the web's badge: %q", theme, i, body[i])
+			}
+		}
+		if !strings.Contains(body[0], p.green) || !strings.Contains(body[3], p.red) {
+			t.Errorf("%s: a gain should be green and a loss red", theme)
+		}
+	}
+}

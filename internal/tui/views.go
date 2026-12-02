@@ -240,7 +240,7 @@ func tabBar(p palette, active Tab) string {
 func tabContent(s State, width int) (string, []string) {
 	switch s.Tab {
 	case "holdings":
-		return holdingsTab(s)
+		return holdingsTab(s, paletteOf(s).cardInner(width))
 	case "warnings":
 		return warningsTab(s)
 	case "tax":
@@ -291,24 +291,43 @@ func rangedHistory(s State) []api.PortfolioHistoryPoint {
 	return timerange.Filter(s.Data.History, func(p api.PortfolioHistoryPoint) string { return p.Date }, s.Range, s.Data.Settings.FYStartMonth(), Now())
 }
 
+// seriesOptions are the chart's: the fiat switch, and the day before the
+// range opens, which its running totals start from.
+func seriesOptions(s State) chart.SeriesOptions {
+	opening := timerange.Opening(s.Data.History, func(p api.PortfolioHistoryPoint) string { return p.Date }, s.Range, s.Data.Settings.FYStartMonth(), Now())
+	return chart.SeriesOptions{IncludeFiat: s.IncludeFiat, Opening: opening}
+}
+
 // portfolioCard: the headline figures, the range control, and the chart.
 func portfolioCard(s State, p palette, width, height int) []string {
 	points := rangedHistory(s)
 	inner := p.cardInner(width)
 	rows := max(1, height-cardExtraRows)
 
+	opts := seriesOptions(s)
 	headline := p.dim + "no history in this range" + p.reset
-	if len(points) > 0 {
+	if f, ok := chart.LastFigures(points, opts); ok {
 		last := points[len(points)-1]
-		headline = p.bold + p.value + output.Money(last.Value) + p.reset +
-			"   " + p.pnl + "unrealised " + output.Signed(last.UnrealizedPL) + p.reset +
-			"   " + p.income + "income " + output.Money(last.CumulativeIncome) + p.reset
+		headline = p.bold + p.value + output.Money(f.Value) + p.reset
+		if !chart.IsZero(f.Net) {
+			// The gap between value and the net-deposits line, in words.
+			label := " vs deposits"
+			if opts.Opening != nil {
+				label = " after deposits"
+			}
+			headline += "   " + p.net + output.Signed(f.Position) + label + p.reset
+		}
+		if !chart.IsZero(f.Owed) {
+			headline += "   " + p.owed + "owed " + output.Money(f.Owed) + p.reset
+		}
+		headline += "   " + p.pnl + "unrealised " + output.Signed(last.UnrealizedPL) + p.reset +
+			"   " + p.income + "income " + output.Money(f.Income) + p.reset
 	}
 	body := []string{headline, rangeStrip(s, p)}
 	if s.Loading {
 		body = append(body, loadingLine(s))
 	} else if chartRows := rows - len(body); chartRows >= 3 {
-		body = append(body, chart.Render(chart.FromHistory(points), chart.Options{Width: inner, Height: chartRows, Colour: true, Palette: &p.chart})...)
+		body = append(body, chart.Render(chart.Series(points, opts), chart.Options{Width: inner, Height: chartRows, Colour: true, Palette: &p.chart})...)
 	}
 	date := ""
 	if len(points) > 0 {
@@ -328,7 +347,11 @@ func rangeStrip(s State, p palette) string {
 			current = i
 		}
 	}
-	return p.tabs(labels, current) + "  " + p.dim + "[ ]" + p.reset
+	fiat := "fiat out"
+	if s.IncludeFiat {
+		fiat = "fiat in"
+	}
+	return p.tabs(labels, current) + "  " + p.dim + "[ ] · i " + fiat + p.reset
 }
 
 // maxNamedSlices is the web breakdown's: five named, the rest as "Other".
@@ -579,7 +602,7 @@ func valueOf(h api.Holding) float64 {
 	return jsstr.ParseNumber(*h.Value)
 }
 
-func holdingLine(p palette, h api.Holding) string {
+func holdingLine(p palette, h api.Holding, column int) string {
 	flag := ""
 	if h.HasMismatch {
 		flag = "  " + p.yellow + "mismatch" + p.reset
@@ -590,15 +613,67 @@ func holdingLine(p palette, h api.Holding) string {
 	// The symbol is cut to its column too: an unresolved token's is its
 	// 42-character contract address, which ran into HELD IN when the TUI
 	// still matched the Node build's screens — that TUI never cut it.
-	return Pad(output.Ellipsize(h.Symbol, holdingsCols-1), holdingsCols) + Pad(where, heldInWidth) + padLeft(output.Qty(h.Quantity), 18) + padLeft(output.Money(h.Value), 16) + flag
+	// In gain green, in loss red, as the web's holdings table colours its
+	// unrealised column — here the asset too, so the list reads at a glance.
+	colour := gainColour(p, h.UnrealizedPL)
+	return colourCell(colour, Pad(output.Ellipsize(h.Symbol, holdingsCols-1), holdingsCols), p) + Pad(where, heldInWidth) +
+		padLeft(output.Qty(h.Quantity), 18) + padLeft(output.Money(h.Value), 16) +
+		unrealisedCell(p, h, column, colour) + flag
 }
 
-func holdingsTab(s State) (string, []string) {
+// The holdings columns before UNREALISED, and its two widths: the figure
+// and its percentage ("+1,234,567.89 (+123.4%)"), or the figure alone.
+const (
+	holdingsFixedWidth = holdingsCols + heldInWidth + 18 + 16
+	unrealisedWide     = 26
+	unrealisedNarrow   = 16
+)
+
+// unrealisedColumn is how wide UNREALISED can be on a card `inner` columns
+// wide: the full column, the figure alone, or 0 — a narrow terminal keeps
+// its existing columns whole, and the asset's colour still says which way
+// it's gone.
+//
+// Room is kept for the mismatch flag after it, which says a figure is wrong
+// and mustn't be the thing cut off.
+func unrealisedColumn(inner int) int {
+	const flag = len("  mismatch")
+	switch {
+	case inner >= holdingsFixedWidth+unrealisedWide+flag:
+		return unrealisedWide
+	case inner >= holdingsFixedWidth+unrealisedNarrow+flag:
+		return unrealisedNarrow
+	}
+	return 0
+}
+
+// unrealisedCell is a holding's paper gain or loss, and on a wide column
+// its share of the cost basis, as the web shows it: "+1,234.56 (+12.3%)",
+// or "—" where the server has no figure to give.
+func unrealisedCell(p palette, h api.Holding, column int, colour string) string {
+	if column == 0 {
+		return ""
+	}
+	if h.UnrealizedPL == nil {
+		return p.dim + padLeft("—", column) + p.reset
+	}
+	text := output.Signed(h.UnrealizedPL)
+	if pct := output.Percent(h.UnrealizedPL, h.CostBasis); pct != "" && column == unrealisedWide {
+		text += " (" + pct + ")"
+	}
+	return colourCell(colour, padLeft(text, column), p)
+}
+
+func holdingsTab(s State, inner int) (string, []string) {
 	p := paletteOf(s)
+	column := unrealisedColumn(inner)
 	header := Pad("ASSET", holdingsCols) + Pad("HELD IN", heldInWidth) + padLeft("QUANTITY", 18) + padLeft("VALUE", 16)
+	if column > 0 {
+		header += padLeft("UNREALISED", column)
+	}
 	var body []string
 	for _, h := range visibleHoldings(s) {
-		body = append(body, holdingLine(p, h))
+		body = append(body, holdingLine(p, h, column))
 	}
 	return header, body
 }
@@ -633,7 +708,9 @@ func taxTab(s State) (string, []string) {
 
 func sourcesTab(s State) (string, []string) {
 	p := paletteOf(s)
-	header := Pad("LABEL", 24) + Pad("ADAPTER", 18) + padLeft("TXNS", 8) + "   " + Pad("SYNCED", 12) + "STATUS"
+	// TYPE as the web's Sources page names it: "Solana wallet", not the
+	// adapter's id.
+	header := Pad("LABEL", 24) + Pad("TYPE", 18) + padLeft("TXNS", 8) + "   " + Pad("SYNCED", 12) + "STATUS"
 	var body []string
 	for _, src := range s.Data.Sources {
 		status := src.SyncStatus
@@ -643,7 +720,9 @@ func sourcesTab(s State) (string, []string) {
 		case src.SyncStatus == "error":
 			status = p.red + "error" + p.reset
 		case src.SyncStatus == "syncing":
-			status = p.cyan + "syncing" + p.reset
+			// Turning while it runs: the same spinner as loading, so a
+			// sync visibly hasn't hung.
+			status = p.cyan + spinner[s.Tick%len(spinner)] + " syncing" + p.reset
 		}
 		synced := "never"
 		if src.LastSyncedAt != nil && *src.LastSyncedAt != "" {
@@ -653,7 +732,7 @@ func sourcesTab(s State) (string, []string) {
 		if src.TransactionCount != nil {
 			count = jsstr.Number(*src.TransactionCount)
 		}
-		body = append(body, Pad(src.Label, 24)+Pad(src.AdapterKey, 18)+padLeft(count, 8)+"   "+Pad(synced, 12)+status)
+		body = append(body, Pad(src.Label, 24)+Pad(output.Ellipsize(src.TypeLabel(), 17), 18)+padLeft(count, 8)+"   "+Pad(synced, 12)+status)
 	}
 	return header, body
 }
@@ -676,17 +755,74 @@ func txAssets(s State) txfmt.Assets {
 	return s.Data.TxAssets
 }
 
+// groupHue is the index into palette.cat of each category group's colour —
+// the web's CATEGORY_GROUP_COLOR (apps/web/lib/category-style.ts), where
+// p.cat is blue, aqua, yellow, violet, magenta, orange. Paired groups (defi
+// in/out, derivatives in/out, outgoing/expense) share a hue there too.
+// "ignored" is the muted foreground, and is handled separately.
+var groupHue = map[string]int{
+	"common":          0,
+	"defi_in":         1,
+	"defi_out":        1,
+	"other_in":        2,
+	"banking":         2,
+	"derivatives_in":  3,
+	"derivatives_out": 3,
+	"other":           4,
+	"outgoing":        5,
+	"expense":         5,
+}
+
+// categoryColour is the escape a category is drawn in, as the web colours
+// its badge; "" for a category it doesn't know, which stays uncoloured.
+func categoryColour(p palette, eventType string) string {
+	group := txfmt.CategoryGroup(eventType)
+	if group == "ignored" {
+		return p.dim
+	}
+	if i, ok := groupHue[group]; ok {
+		return p.cat[i]
+	}
+	return ""
+}
+
+// gainColour is green for a gain and red for a loss, as the web's Gain
+// column; nothing for zero or no figure.
+func gainColour(p palette, gain *string) string {
+	if gain == nil {
+		return ""
+	}
+	v := strings.TrimSpace(*gain)
+	switch {
+	case strings.HasPrefix(v, "-"):
+		if strings.Trim(v, "-0.") != "" {
+			return p.red
+		}
+	case strings.Trim(v, "+0.") != "":
+		return p.green
+	}
+	return ""
+}
+
+func colourCell(colour, cell string, p palette) string {
+	if colour == "" {
+		return cell
+	}
+	return colour + cell + p.reset
+}
+
 func transactionsTab(s State) (string, []string) {
 	p := paletteOf(s)
 	header := Pad("DATE (UTC)", txWhenWidth) + Pad("TYPE", txTypeWidth) + padLeft("OUT", txLegWidth) + padLeft("IN", txLegWidth) + padLeft("GAIN/LOSS", txGainWidth) + "  SOURCE"
 	assets := txAssets(s)
 	var body []string
 	for _, e := range s.Data.Transactions {
+		gain := txfmt.GainLoss(e)
 		body = append(body, Pad(txfmt.When(e.Ts), txWhenWidth)+
-			Pad(output.Ellipsize(txfmt.Type(e), txTypeWidth-1), txTypeWidth)+
+			colourCell(categoryColour(p, e.EventType), Pad(output.Ellipsize(txfmt.Type(e), txTypeWidth-1), txTypeWidth), p)+
 			padLeft(output.Ellipsize(txfmt.Legs(e, "out", assets), txLegWidth-1), txLegWidth)+
 			padLeft(output.Ellipsize(txfmt.Legs(e, "in", assets), txLegWidth-1), txLegWidth)+
-			padLeft(output.Signed(txfmt.GainLoss(e)), txGainWidth)+
+			colourCell(gainColour(p, gain), padLeft(output.Signed(gain), txGainWidth), p)+
 			"  "+p.dim+txfmt.Source(e)+p.reset)
 	}
 	// A trailing line, not a row: the cursor never lands on it.
@@ -847,6 +983,8 @@ func helpScreen(s State, p palette, width, height int) []string {
 		"1..6           jump to a tab",
 		"⏎              open the selected transaction (Transactions tab)",
 		"[ ]            narrow / widen the chart's time range",
+		"i              include fiat cash in the chart, or leave it out",
+		"click          a tab, a range, or a row; again to open it",
 		"r              reload this entity",
 		"t              switch theme (Terminal / Cypherpunk)",
 		"f or /         filter transactions (Transactions tab)",

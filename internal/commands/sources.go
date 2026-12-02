@@ -124,7 +124,7 @@ func SourcesSync(c *client.Client, o SyncOptions) (int, error) {
 		}
 		var targets []api.Source
 		for _, src := range sources {
-			if (o.All && src.SyncEnabled) || (!o.All && (src.ID == o.Source || src.Label == o.Source)) {
+			if (o.All && src.Syncable()) || (!o.All && (src.ID == o.Source || src.Label == o.Source)) {
 				targets = append(targets, src)
 			}
 		}

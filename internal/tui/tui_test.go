@@ -471,3 +471,56 @@ func column(line, sub string) int {
 	}
 	return len(utf16.Encode([]rune(line[:i])))
 }
+
+func TestIncludeFiatKey(t *testing.T) {
+	st := opened(func(st *State) { st.Tab = "chart" })
+	if st.IncludeFiat {
+		t.Fatal("fiat is out by default, as on the web")
+	}
+	if !press(st, "i").IncludeFiat || press(press(st, "i"), "i").IncludeFiat {
+		t.Error("i toggles fiat on the chart tab")
+	}
+	st.Tab = "holdings"
+	if press(st, "i").IncludeFiat {
+		t.Error("i does nothing off the chart tab")
+	}
+}
+
+func TestSourcesTabSyncing(t *testing.T) {
+	st := opened(func(st *State) {
+		st.Tab, st.Loading = "sources", false
+		st.Data.Sources = []api.Source{
+			{ID: "a", Label: "Phantom", AdapterKey: "solana_helius", AdapterLabel: "Solana wallet", SyncEnabled: true, SyncStatus: "syncing"},
+			{ID: "b", Label: "Kraken main", AdapterKey: "kraken", AdapterLabel: "Kraken", SyncEnabled: true, SyncStatus: "idle"},
+			{ID: "c", Label: "Future", AdapterKey: "not_yet_known", SyncEnabled: true, SyncStatus: "idle"},
+		}
+	})
+	if !AnySourceSyncing(st) {
+		t.Fatal("a source the server says is syncing should count")
+	}
+	header, body := sourcesTab(st)
+	if !strings.Contains(header, "TYPE") || !strings.Contains(body[0], "Solana wallet") || !strings.Contains(body[1], "Kraken") {
+		t.Errorf("the type should be the API's label, not the adapter id: %q / %q", body[0], body[1])
+	}
+	if !strings.Contains(body[2], "not_yet_known") {
+		t.Error("a server without adapterLabel falls back to the key")
+	}
+	// The spinner turns with the tick, on the syncing row only.
+	frames := map[string]bool{}
+	for tick := 0; tick < len(spinner); tick++ {
+		st.Tick = tick
+		_, body = sourcesTab(st)
+		frames[strings.Fields(StripAnsi(body[0]))[len(strings.Fields(StripAnsi(body[0])))-2]] = true
+		if strings.ContainsAny(StripAnsi(body[1]), strings.Join(spinner, "")) {
+			t.Error("an idle source shouldn't spin")
+		}
+	}
+	if len(frames) < 3 {
+		t.Errorf("the marker should change as it ticks, saw %v", frames)
+	}
+
+	st.Data.Sources[0].SyncStatus = "idle"
+	if AnySourceSyncing(st) {
+		t.Error("nothing syncing once every source is idle")
+	}
+}

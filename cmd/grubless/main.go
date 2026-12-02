@@ -80,6 +80,7 @@ TRANSACTIONS OPTIONS
 
 PORTFOLIO OPTIONS
   --range <key>                 24h, 1w, 1m, 3m, 6m, 1y, fy, all (default all)
+  --include-fiat                Count bank balances and exchange cash in the chart, as the web's switch
 
 WARNINGS OPTIONS
   --fail-on-blocking            Exit 4 if blocking issues exist (CI gate)
@@ -91,6 +92,7 @@ ENVIRONMENT
   GRUBLESS_TOKEN                API token; takes precedence over stored config
   GRUBLESS_API_URL              Default API endpoint
   GRUBLESS_THEME                Interface theme: cypher (default) or terminal; t switches it
+  GRUBLESS_MOUSE                0 turns off mouse support in the interactive interface
   NO_COLOR                      Disable colour
 
 EXIT CODES
@@ -124,6 +126,7 @@ var options = map[string]args.Option{
 	"timeout":          {Kind: args.String},
 	"year":             {Kind: args.String},
 	"range":            {Kind: args.String},
+	"include-fiat":     {Kind: args.Bool},
 	"out":              {Kind: args.String},
 	"token":            {Kind: args.String},
 	"api-url":          {Kind: args.String},
@@ -256,7 +259,7 @@ func run(argv []string) (int, error) {
 
 	case "portfolio":
 		r, _ := p.Str("range")
-		return commands.Portfolio(c, scope, r)
+		return commands.Portfolio(c, scope, r, p.Bools["include-fiat"])
 
 	case "tax-summary":
 		year, _ := p.Str("year")

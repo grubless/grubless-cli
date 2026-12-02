@@ -8,6 +8,7 @@ import (
 
 	"github.com/grubless/grubless-cli/internal/api"
 	"github.com/grubless/grubless-cli/internal/jsstr"
+	"github.com/grubless/grubless-cli/internal/output"
 )
 
 // A port of src/test/chart.test.ts. What's worth asserting is the frame
@@ -240,5 +241,75 @@ func TestFromHistory(t *testing.T) {
 	p := FromHistory([]api.PortfolioHistoryPoint{{Date: "2026-08-07", Value: &v, CumulativeIncome: &inc, UnrealizedPL: &pl}})[0]
 	if p != (Point{Date: "2026-08-07", Value: 721022.17, Income: 4321.5, Pnl: -987.65}) {
 		t.Errorf("FromHistory = %+v", p)
+	}
+}
+
+func histPoint(date, value, income, net, owed, fiat, fiatOwed, netExFiat string) api.PortfolioHistoryPoint {
+	opt := func(v string) *string {
+		if v == "" {
+			return nil
+		}
+		return &v
+	}
+	return api.PortfolioHistoryPoint{
+		Date: date, Value: opt(value), CumulativeIncome: opt(income), UnrealizedPL: opt("0"),
+		NetContributed: opt(net), Liabilities: opt(owed), FiatValue: opt(fiat), FiatOwed: opt(fiatOwed), NetContributedExFiat: opt(netExFiat),
+	}
+}
+
+// As the web's chartSeries: fiat out by default, debt off value, and over a
+// window the running totals start from the day before it.
+func TestSeriesMatchesWeb(t *testing.T) {
+	day1 := histPoint("2026-06-30", "1000", "100", "800", "50", "200", "10", "700")
+	day2 := histPoint("2026-07-01", "1500.10", "150", "900", "60", "300", "20", "750")
+
+	f, _ := LastFigures([]api.PortfolioHistoryPoint{day2}, SeriesOptions{})
+	// 1500.10 - 300 fiat - (60 - 20) owed
+	if got := output.Money(f.Value); got != "1,160.10" {
+		t.Errorf("value = %s, want fiat out and debt off", got)
+	}
+	if output.Money(f.Owed) != "40.00" || output.Money(f.Net) != "750.00" || output.Signed(f.Position) != "+410.10" {
+		t.Errorf("owed/net/position = %s %s %s", output.Money(f.Owed), output.Money(f.Net), output.Signed(f.Position))
+	}
+
+	f, _ = LastFigures([]api.PortfolioHistoryPoint{day2}, SeriesOptions{IncludeFiat: true})
+	if output.Money(f.Value) != "1,440.10" || output.Money(f.Net) != "900.00" {
+		t.Errorf("with fiat: value %s net %s", output.Money(f.Value), output.Money(f.Net))
+	}
+
+	// Windowed: net starts at the opening's value (1000-200-40 = 760) and
+	// moves only with deposits since (750-700); income starts at nil.
+	f, _ = LastFigures([]api.PortfolioHistoryPoint{day2}, SeriesOptions{Opening: &day1})
+	if output.Money(f.Net) != "810.00" || output.Money(f.Income) != "50.00" {
+		t.Errorf("windowed: net %s income %s", output.Money(f.Net), output.Money(f.Income))
+	}
+
+	// An older response without the fiat split is left alone.
+	old := histPoint("2026-07-01", "1000", "0", "", "", "", "", "")
+	if f, _ := LastFigures([]api.PortfolioHistoryPoint{old}, SeriesOptions{}); output.Money(f.Value) != "1,000.00" || !IsZero(f.Net) {
+		t.Errorf("old point: value %s net %v", output.Money(f.Value), f.Net)
+	}
+}
+
+func TestNetAndOwedLines(t *testing.T) {
+	pal := Palette{Value: "<V>", Income: "<I>", Pnl: "<P>", Net: "<N>", Owed: "<O>", Label: "", Baseline: "", Reset: "</>"}
+	var points []Point
+	for i := 0; i < 40; i++ {
+		points = append(points, Point{Date: "2026-01-01", Value: 1000 + float64(i*10), Net: 600, Owed: 200})
+	}
+	out := strings.Join(Render(points, Options{Width: 60, Height: 12, Colour: true, Palette: &pal}), "\n")
+	if !strings.Contains(out, "<N>") || !strings.Contains(out, "<O>") {
+		t.Error("net deposits and owed should each be drawn in their colour")
+	}
+	// Dashed: the net line's row has gaps in it.
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "<N>") && strings.Count(line, "<N>") < 3 {
+			t.Errorf("net deposits should be dashed: %q", line)
+		}
+	}
+	// Without them, neither is drawn.
+	plain := strings.Join(Render([]Point{{Date: "a", Value: 1}, {Date: "b", Value: 2}}, Options{Width: 60, Height: 12, Colour: true, Palette: &pal}), "\n")
+	if strings.Contains(plain, "<N>") || strings.Contains(plain, "<O>") {
+		t.Error("empty series shouldn't be drawn")
 	}
 }

@@ -30,7 +30,7 @@ type historyPoint struct {
 	value jsonv.Value
 }
 
-func Portfolio(c *client.Client, s Scope, rangeFlag string) (int, error) {
+func Portfolio(c *client.Client, s Scope, rangeFlag string, includeFiat bool) (int, error) {
 	r, err := parseRange(rangeFlag)
 	if err != nil {
 		return 0, err
@@ -70,6 +70,7 @@ func Portfolio(c *client.Client, s Scope, rangeFlag string) (int, error) {
 			rows[j] = historyPoint{p, items(value)[j]}
 		}
 		points := timerange.Filter(rows, func(p historyPoint) string { return p.Date }, r, settings.FYStartMonth(), clock.Now())
+		opening := timerange.Opening(all, func(p api.PortfolioHistoryPoint) string { return p.Date }, r, settings.FYStartMonth(), clock.Now())
 
 		if s.JSON {
 			// The range is echoed back: a filtered array with no record of the
@@ -85,7 +86,7 @@ func Portfolio(c *client.Client, s Scope, rangeFlag string) (int, error) {
 		if i > 0 {
 			output.Out("")
 		}
-		printChart(entity, points, len(entities) > 1, len(all) > 0, r)
+		printChart(entity, points, len(entities) > 1, len(all) > 0, r, chart.SeriesOptions{IncludeFiat: includeFiat, Opening: opening})
 	}
 
 	if s.JSON {
@@ -108,7 +109,7 @@ func parseRange(value string) (timerange.Key, error) {
 	return timerange.Key(value), nil
 }
 
-func printChart(entity api.Entity, points []historyPoint, showName, hasAnyHistory bool, r timerange.Key) {
+func printChart(entity api.Entity, points []historyPoint, showName, hasAnyHistory bool, r timerange.Key, opts chart.SeriesOptions) {
 	if showName {
 		output.Out(output.Bold(entity.Name))
 	}
@@ -122,20 +123,33 @@ func printChart(entity api.Entity, points []historyPoint, showName, hasAnyHistor
 		}
 		return
 	}
+	history := make([]api.PortfolioHistoryPoint, len(points))
+	for i, p := range points {
+		history[i] = p.PortfolioHistoryPoint
+	}
+	series := chart.Series(history, opts)
 	last := points[len(points)-1]
-	output.Out(output.Dim(last.Date + "   VALUE " + output.Money(last.Value) +
-		"   UNREALISED " + output.Signed(last.UnrealizedPL) +
-		"   INCOME " + output.Money(last.CumulativeIncome)))
+	f, _ := chart.LastFigures(history, opts)
+	headline := last.Date + "   VALUE " + output.Money(f.Value)
+	if !chart.IsZero(f.Net) {
+		// The gap between value and the net-deposits line, said in words.
+		label := "   VS DEPOSITS "
+		if opts.Opening != nil {
+			label = "   AFTER DEPOSITS "
+		}
+		headline += label + output.Signed(f.Position)
+	}
+	if !chart.IsZero(f.Owed) {
+		headline += "   OWED " + output.Money(f.Owed)
+	}
+	headline += "   UNREALISED " + output.Signed(last.UnrealizedPL) + "   INCOME " + output.Money(f.Income)
+	output.Out(output.Dim(headline))
 
 	width := defaultWidth
 	if cols, ok := output.Columns(); ok {
 		width = cols
 	}
-	history := make([]api.PortfolioHistoryPoint, len(points))
-	for i, p := range points {
-		history[i] = p.PortfolioHistoryPoint
-	}
-	lines := chart.Render(chart.FromHistory(history), chart.Options{Width: max(minWidth, width), Height: chartRows, Colour: output.UseColour})
+	lines := chart.Render(series, chart.Options{Width: max(minWidth, width), Height: chartRows, Colour: output.UseColour})
 	for _, line := range lines {
 		output.Out(jsstr.TrimEnd(line))
 	}

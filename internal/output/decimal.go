@@ -31,3 +31,26 @@ func SumDecimals(values ...*string) *string {
 	s := sum.FloatString(30)
 	return &s
 }
+
+// Percent is part as a signed share of whole, to one decimal place:
+// "+12.3%". Exact, in big.Rat; "" when either is missing or whole isn't
+// positive, where a percentage would mean nothing.
+func Percent(part, whole *string) string {
+	if part == nil || whole == nil {
+		return ""
+	}
+	p, ok1 := new(big.Rat).SetString(*part)
+	w, ok2 := new(big.Rat).SetString(*whole)
+	if !ok1 || !ok2 || w.Sign() <= 0 {
+		return ""
+	}
+	pct := new(big.Rat).Mul(new(big.Rat).Quo(p, w), big.NewRat(100, 1))
+	text := pct.FloatString(1)
+	switch {
+	case text == "0.0" || text == "-0.0":
+		return "0.0%"
+	case pct.Sign() > 0:
+		return "+" + text + "%"
+	}
+	return text + "%"
+}

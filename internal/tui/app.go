@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -44,6 +45,10 @@ type app struct {
 	// themeFromEnv: GRUBLESS_THEME chose the theme, so a switch with `t`
 	// can't outlast the session, and says so.
 	themeFromEnv bool
+	// watching: a sync poller is running — at most one at a time. syncIDs
+	// are the sources this session queued, whose outcome it reports.
+	watching bool
+	syncIDs  []string
 }
 
 // Run opens the interface and blocks until the user quits.
@@ -131,12 +136,14 @@ func (a *app) tickerC() <-chan time.Time {
 	return a.spinner.C
 }
 
-// syncSpinner runs the spinner only while something is loading: waking every
-// 120ms to redraw an idle screen is a battery cost for nothing.
+// syncSpinner runs the spinner only while something is loading or a source
+// is syncing: waking every 120ms to redraw an idle screen is a battery cost
+// for nothing.
 func (a *app) syncSpinner() {
-	if a.state.Loading && a.spinner == nil {
+	busy := a.state.Loading || AnySourceSyncing(a.state)
+	if busy && a.spinner == nil {
 		a.spinner = time.NewTicker(spinnerInterval)
-	} else if !a.state.Loading {
+	} else if !busy {
 		a.stopSpinner()
 	}
 }
@@ -200,6 +207,20 @@ func (a *app) readKeys() {
 }
 
 func (a *app) onKey(key Key) {
+	switch key.Name {
+	case "click":
+		for _, k := range Click(a.state, a.term.Width(), a.term.Height(), key.X, key.Y) {
+			if a.done {
+				return
+			}
+			a.onKey(k)
+		}
+		return
+	case "wheelup":
+		key = Key{Name: "up"}
+	case "wheeldown":
+		key = Key{Name: "down"}
+	}
 	next, action := Reduce(a.state, key, ViewportRows(a.term.Height()))
 	a.setState(next)
 
@@ -326,6 +347,11 @@ func (a *app) loadEntityData(entity api.Entity) {
 			next.Loading = false
 			a.setState(next)
 			a.loadExtras(entity)
+			// A sync already under way — scheduled, or started from the web
+			// — is followed too, so its spinner turns and then stops.
+			if AnySourceSyncing(next) && !a.watching {
+				a.watchSync(entity)
+			}
 		})
 	}()
 }
@@ -462,7 +488,7 @@ func filterError(err error) error {
 func (a *app) startSync(entity api.Entity) {
 	var sources []api.Source
 	for _, s := range a.state.Data.Sources {
-		if s.SyncEnabled {
+		if s.Syncable() {
 			sources = append(sources, s)
 		}
 	}
@@ -475,58 +501,123 @@ func (a *app) startSync(entity api.Entity) {
 		return
 	}
 	go func() {
+		// Every source is tried: one refusal (a source already syncing, say)
+		// mustn't leave the rest unsynced, as stopping at the first did.
+		var ids []string
+		var failures []string
 		for _, s := range sources {
 			// skipPriceBackfill across a multi-source run, as in the command.
 			if err := a.client.Post("/sources/"+s.ID+"/sync", map[string]bool{"full": false, "skipPriceBackfill": len(sources) > 1}); err != nil {
-				a.post(func() { a.fail(err) })
-				return
+				failures = append(failures, s.Label+": "+syncFailure(err))
+				continue
 			}
+			ids = append(ids, s.ID)
 		}
+		queued := len(ids)
 		a.post(func() {
 			next := a.state
-			next.Message = msg(fmt.Sprintf("Queued %d source(s)…", len(sources)))
-			next.MessageKind = "info"
+			a.syncIDs = ids
+			// The server marks a source syncing the moment it's queued; so
+			// does the screen, rather than waiting for the first poll.
+			next.Data.Sources = slices.Clone(next.Data.Sources)
+			for i := range next.Data.Sources {
+				if slices.Contains(ids, next.Data.Sources[i].ID) {
+					next.Data.Sources[i].SyncStatus = "syncing"
+				}
+			}
+			if len(failures) == 0 {
+				next.Message = msg(fmt.Sprintf("Queued %d source(s)…", queued))
+				next.MessageKind = "info"
+			} else {
+				next.Message = msg(fmt.Sprintf("Queued %d of %d — %s", queued, len(sources), strings.Join(failures, " · ")))
+				next.MessageKind = "error"
+			}
+			if queued == 0 {
+				next.Syncing = false
+				a.setState(next)
+				return
+			}
 			a.setState(next)
-			a.watchSync(entity)
+			if !a.watching {
+				a.watchSync(entity)
+			}
 		})
 	}()
+}
+
+// syncFailure is why one source's sync was refused, short enough for the
+// status bar: the server's own message, without the method and path the
+// command line prints before it.
+func syncFailure(err error) string {
+	text := strings.SplitN(err.Error(), "\n", 2)[0]
+	if _, rest, ok := strings.Cut(text, "): "); ok {
+		return rest
+	}
+	return text
 }
 
 // watchSync polls activity while a sync runs, showing the worker's own
 // progress text — the one thing a TUI does better than the scriptable path.
 // It re-observes; it never re-triggers.
 func (a *app) watchSync(entity api.Entity) {
+	a.watching = true
 	time.AfterFunc(syncPoll, func() {
-		activity, err := getJSON[[]api.EntityActivity](a.client, "/entities/"+entity.ID+"/activity")
+		base := "/entities/" + entity.ID
+		activity, err := getJSON[[]api.EntityActivity](a.client, base+"/activity")
+		var sources []api.Source
+		if err == nil {
+			sources, err = getJSON[[]api.Source](a.client, base+"/sources")
+		}
 		a.post(func() {
+			// Moved to another entity: this one's sync is no longer on screen.
+			if a.state.SelectedEntity == nil || a.state.SelectedEntity.ID != entity.ID {
+				a.watching, a.syncIDs = false, nil
+				return
+			}
 			if err != nil {
+				a.watching = false
 				a.fail(err)
 				return
 			}
-			var running, failed []api.EntityActivity
-			for _, act := range activity {
-				switch act.Status {
-				case "running":
-					running = append(running, act)
-				case "error":
-					failed = append(failed, act)
-				}
-			}
 			next := a.state
 			next.Data.Activity = activity
-			if len(running) > 0 {
+			next.Data.Sources = sources
+
+			// Each source's own status is what's in flight: the server sets
+			// it when a sync is queued and clears it when the worker is done.
+			// The activity feed only supplies the words — its rows include
+			// every earlier run, and a queued job isn't "running" yet.
+			if AnySourceSyncing(next) {
 				next.Message = msg("Syncing…")
-				if running[0].Message != nil {
-					next.Message = msg(*running[0].Message)
+				for _, act := range activity {
+					if act.Status == "running" && act.Message != nil {
+						next.Message = msg(*act.Message)
+						break
+					}
 				}
 				next.MessageKind = "info"
 				a.setState(next)
 				a.watchSync(entity)
 				return
 			}
+
+			a.watching = false
 			next.Syncing = false
+			// Failures among the sources this session queued — not every
+			// error the feed has ever recorded.
+			var failed []string
+			for _, src := range sources {
+				if slices.Contains(a.syncIDs, src.ID) && src.SyncStatus == "error" {
+					reason := src.Label
+					if src.SyncError != nil && *src.SyncError != "" {
+						reason += ": " + strings.SplitN(*src.SyncError, "\n", 2)[0]
+					}
+					failed = append(failed, reason)
+				}
+			}
+			a.syncIDs = nil
 			if len(failed) > 0 {
-				next.Message = msg(fmt.Sprintf("%d source(s) failed", len(failed)))
+				next.Message = msg(fmt.Sprintf("%d source(s) failed — %s", len(failed), strings.Join(failed, " · ")))
 				next.MessageKind = "error"
 			} else {
 				next.Message = msg("Sync finished")

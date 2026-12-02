@@ -93,6 +93,9 @@ type State struct {
 	TxFilter TxFilter `json:"txFilter"`
 	// Filter is the open filter form, or nil.
 	Filter *FilterForm `json:"filter"`
+	// IncludeFiat counts bank balances and exchange cash in the chart — the
+	// web's "Include fiat" switch, off by default as there.
+	IncludeFiat bool `json:"includeFiat"`
 }
 
 func InitialState() State {
@@ -107,6 +110,17 @@ func InitialState() State {
 }
 
 func msg(s string) *string { return &s }
+
+// AnySourceSyncing is whether any of the entity's sources is syncing, by the
+// server's own account — what keeps the sync poller and the spinner going.
+func AnySourceSyncing(s State) bool {
+	for _, src := range s.Data.Sources {
+		if src.SyncStatus == "syncing" {
+			return true
+		}
+	}
+	return false
+}
 
 // RowCount is how many rows the active tab has — it drives cursor clamping.
 func RowCount(s State) int {
@@ -272,6 +286,28 @@ func Reduce(state State, key Key, viewportRows int) (State, Action) {
 		next.Cursor, next.EntityIndex = last, last
 		return withMore(clampScroll(next, viewportRows), viewportRows)
 
+	// A clicked row (see Click): selects it, or opens it if it was already
+	// selected — as ⏎ would.
+	case "select":
+		if state.SelectedEntity == nil {
+			if key.Row < 0 || key.Row >= len(state.Entities) {
+				return next, ActNone
+			}
+			if key.Row == state.EntityIndex {
+				return Reduce(state, Key{Name: "return"}, viewportRows)
+			}
+			next.EntityIndex, next.Cursor = key.Row, key.Row
+			return clampScroll(next, viewportRows), ActNone
+		}
+		if key.Row < 0 || key.Row >= RowCount(state) {
+			return next, ActNone
+		}
+		if key.Row == state.Cursor {
+			return Reduce(state, Key{Name: "return"}, viewportRows)
+		}
+		next.Cursor = key.Row
+		return withMore(clampScroll(next, viewportRows), viewportRows)
+
 	case "return":
 		if state.SelectedEntity != nil && state.Tab == "transactions" && !state.Loading && state.Cursor < len(state.Data.Transactions) {
 			next.Detail = true
@@ -315,6 +351,14 @@ func Reduce(state State, key Key, viewportRows int) (State, Action) {
 			delta = 1
 		}
 		next.Range = stepRange(state.Range, delta)
+		return next, ActNone
+
+	// The web's "Include fiat" switch, chart tab only.
+	case "i":
+		if state.SelectedEntity == nil || state.Tab != "chart" {
+			return next, ActNone
+		}
+		next.IncludeFiat = !state.IncludeFiat
 		return next, ActNone
 
 	case "r":

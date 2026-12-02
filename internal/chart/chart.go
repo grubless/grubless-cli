@@ -14,6 +14,7 @@ package chart
 
 import (
 	"math"
+	"math/big"
 	"strings"
 	"unicode/utf16"
 
@@ -120,16 +121,114 @@ type Point struct {
 	Value  float64
 	Income float64
 	Pnl    float64
+	// Net is net deposits: what was put in less what was taken out. Owed is
+	// what the entity owed that day, already taken off Value.
+	Net  float64
+	Owed float64
 }
 
-// FromHistory is the single place a portfolio figure becomes a float.
+// SeriesOptions are the web chart's: chartSeries in the main repo's
+// packages/client-core/src/chart-series.ts.
+type SeriesOptions struct {
+	// IncludeFiat counts bank balances and exchange cash in the portfolio.
+	// Off by default, as on the web.
+	IncludeFiat bool
+	// Opening is the last point before a range's window, or nil for all
+	// time. Over a window, net deposits start at what the portfolio was
+	// worth then and income starts at nil, rather than carrying every
+	// earlier year.
+	Opening *api.PortfolioHistoryPoint
+}
+
+// FromHistory is Series with the web's defaults over all time.
 func FromHistory(points []api.PortfolioHistoryPoint) []Point {
+	return Series(points, SeriesOptions{})
+}
+
+// Series is the single place a portfolio figure becomes a float, after
+// Figures has done the web's arithmetic on it exactly.
+func Series(points []api.PortfolioHistoryPoint, opts SeriesOptions) []Point {
 	out := make([]Point, len(points))
 	for i, p := range points {
-		out[i] = Point{Date: p.Date, Value: number(p.Value), Income: number(p.CumulativeIncome), Pnl: number(p.UnrealizedPL)}
+		f := figuresAt(p, opts)
+		out[i] = Point{Date: p.Date, Value: float(f.Value), Income: float(f.Income), Pnl: number(p.UnrealizedPL), Net: float(f.Net), Owed: float(f.Owed)}
 	}
 	return out
 }
+
+// Figures are one day's numbers as the web's chart shows them, exact.
+type Figures struct {
+	// Value is net of what's owed, fiat out unless included.
+	Value, Owed *string
+	// Net is net deposits and Income cumulative income — over a window,
+	// both measured from its opening.
+	Net, Income *string
+	// Position is Value less Net: ahead of (or behind) what was put in.
+	Position *string
+}
+
+// LastFigures is the window's final day, for a headline; ok is false for an
+// empty window.
+func LastFigures(points []api.PortfolioHistoryPoint, opts SeriesOptions) (Figures, bool) {
+	if len(points) == 0 {
+		return Figures{}, false
+	}
+	return figuresAt(points[len(points)-1], opts), true
+}
+
+func figuresAt(p api.PortfolioHistoryPoint, opts SeriesOptions) Figures {
+	value, income, net, owed := prepare(p, opts.IncludeFiat)
+	if opts.Opening != nil {
+		oValue, oIncome, oNet, _ := prepare(*opts.Opening, opts.IncludeFiat)
+		net.Add(net, oValue).Sub(net, oNet)
+		income.Sub(income, oIncome)
+	}
+	position := new(big.Rat).Sub(value, net)
+	return Figures{Value: str(value), Owed: str(owed), Net: str(net), Income: str(income), Position: str(position)}
+}
+
+// prepare is one point as the web's prepare() (chart-series.ts) leaves it:
+// fiat in or out, then what's owed taken off value. Exact, in big.Rat, so
+// the figures a person reads are the server's to the cent.
+func prepare(p api.PortfolioHistoryPoint, includeFiat bool) (value, income, net, owed *big.Rat) {
+	value, income, net, owed = rat(p.Value), rat(p.CumulativeIncome), rat(p.NetContributed), rat(p.Liabilities)
+	// A point from before the API reported the split is left as it is
+	// rather than guessed at.
+	if !includeFiat && p.FiatValue != nil {
+		value.Sub(value, rat(p.FiatValue))
+		owed.Sub(owed, rat(p.FiatOwed))
+		if owed.Sign() < 0 {
+			owed.SetInt64(0)
+		}
+		if p.NetContributedExFiat != nil {
+			net = rat(p.NetContributedExFiat)
+		}
+	}
+	value.Sub(value, owed)
+	return value, income, net, owed
+}
+
+// rat is a decimal string as an exact rational; nil or unparseable is 0, as
+// Number(x ?? 0) is on the web.
+func rat(s *string) *big.Rat {
+	r := new(big.Rat)
+	if s != nil {
+		if _, ok := r.SetString(*s); !ok {
+			r.SetInt64(0)
+		}
+	}
+	return r
+}
+
+func str(r *big.Rat) *string {
+	s := r.FloatString(30)
+	return &s
+}
+
+// IsZero is whether a figure is nil or exactly zero.
+func IsZero(s *string) bool { return s == nil || rat(s).Sign() == 0 }
+
+func float(s *string) float64 { return number(s) }
 
 // number is Number(x) for a string-or-null field: null is 0.
 func number(s *string) float64 {
@@ -227,6 +326,8 @@ func newPainter(colour bool, reset string) painter {
 // supplies its own; the zero value is the terminal's own colours, below.
 type Palette struct {
 	Value, Income, Pnl string
+	// Net is the net-deposits line (drawn dashed) and Owed the debt line.
+	Net, Owed string
 	// Label is the axis text; Baseline the P&L strip's zero line.
 	Label, Baseline string
 	// Reset ends a run — for a theme with its own background, a reset that
@@ -236,7 +337,7 @@ type Palette struct {
 
 // TerminalPalette is the terminal's own colours, and what every caller got
 // before themes existed.
-var TerminalPalette = Palette{Value: Cyan, Income: Green, Pnl: Yellow, Label: Dim, Baseline: Dim, Reset: Reset}
+var TerminalPalette = Palette{Value: Cyan, Income: Green, Pnl: Yellow, Net: Yellow, Owed: Red, Label: Dim, Baseline: Dim, Reset: Reset}
 
 // Options for Render. Colour is on for the TUI; `grubless portfolio` turns
 // it off when stdout isn't a terminal. A nil Palette is TerminalPalette.
@@ -272,36 +373,49 @@ func Render(points []Point, opts Options) []string {
 		return lines
 	}
 
-	hasIncome, hasPnl := false, false
+	var has lines
 	for _, p := range points {
-		hasIncome = hasIncome || p.Income != 0
-		hasPnl = hasPnl || p.Pnl != 0
+		has.income = has.income || p.Income != 0
+		has.net = has.net || p.Net != 0
+		has.owed = has.owed || p.Owed != 0
+		has.pnl = has.pnl || p.Pnl != 0
 	}
 
 	strip := 0
-	if hasPnl && opts.Height >= minHeightForPnl {
+	if has.pnl && opts.Height >= minHeightForPnl {
 		strip = pnlRows
 	}
 	plotRows := max(1, opts.Height-1-strip)
 	dotsWide := plotCols * dotsX
 	sampled := Resample(points, dotsWide)
 
-	lines := mainPlot(sampled, plotCols, plotRows, dotsWide, hasIncome, paint, pal)
+	lines := mainPlot(sampled, plotCols, plotRows, dotsWide, has, paint, pal)
 	if strip > 0 {
 		lines = append(lines, pnlStrip(sampled, plotCols, strip, dotsWide, paint, pal)...)
 	}
 	return append(lines, dateAxis(points, plotCols, paint, pal))
 }
 
-func mainPlot(points []Point, plotCols, plotRows, dotsWide int, hasIncome bool, paint painter, pal Palette) []string {
+// lines is which optional series have anything in them. One with nothing
+// isn't drawn and doesn't pull the axis to zero.
+type lines struct{ income, net, owed, pnl bool }
+
+func mainPlot(points []Point, plotCols, plotRows, dotsWide int, has lines, paint painter, pal Palette) []string {
+	income := func(p Point) float64 { return p.Income }
+	net := func(p Point) float64 { return p.Net }
+	owed := func(p Point) float64 { return p.Owed }
+	value := func(p Point) float64 { return p.Value }
+
 	var all []float64
-	for _, p := range points {
-		all = append(all, p.Value)
+	all = append(all, series(points, value)...)
+	if has.income {
+		all = append(all, series(points, income)...)
 	}
-	if hasIncome {
-		for _, p := range points {
-			all = append(all, p.Income)
-		}
+	if has.net {
+		all = append(all, series(points, net)...)
+	}
+	if has.owed {
+		all = append(all, series(points, owed)...)
 	}
 
 	rawMin := jsstr.Min(all...)
@@ -321,15 +435,18 @@ func mainPlot(points []Point, plotCols, plotRows, dotsWide int, hasIncome bool, 
 		return clampDot(jsstr.Round((1-ratio)*float64(dotsHigh-1)), dotsHigh)
 	}
 
-	// Value last so it wins a cell both series land in — then reversed, so
-	// value is the first layer merge() consults.
-	var layers []layer
-	if hasIncome {
-		layers = append(layers, layer{draw(series(points, func(p Point) float64 { return p.Income }), toY, plotCols, plotRows, dotsWide), pal.Income})
+	// merge() gives a shared cell to the first layer: value, then income,
+	// net deposits, owed — what's read first wins.
+	layers := []layer{{draw(series(points, value), toY, plotCols, plotRows, dotsWide), pal.Value}}
+	if has.income {
+		layers = append(layers, layer{draw(series(points, income), toY, plotCols, plotRows, dotsWide), pal.Income})
 	}
-	layers = append(layers, layer{draw(series(points, func(p Point) float64 { return p.Value }), toY, plotCols, plotRows, dotsWide), pal.Value})
-	for i, j := 0, len(layers)-1; i < j; i, j = i+1, j-1 {
-		layers[i], layers[j] = layers[j], layers[i]
+	if has.net {
+		// Dashed, as on the web: it's a reference line, not a holding.
+		layers = append(layers, layer{dashed(draw(series(points, net), toY, plotCols, plotRows, dotsWide)), pal.Net})
+	}
+	if has.owed {
+		layers = append(layers, layer{draw(series(points, owed), toY, plotCols, plotRows, dotsWide), pal.Owed})
 	}
 
 	plot := merge(layers, plotCols, plotRows, paint)
@@ -419,6 +536,19 @@ func draw(values []float64, toY func(float64) int, plotCols, plotRows, dotsWide 
 			c.line(prevX, prevY, x, y)
 		}
 		prevX, prevY = x, y
+	}
+	return c
+}
+
+// dashed blanks every other pair of braille columns, so a line reads as
+// dashes: two cells on, two off.
+func dashed(c *canvas) *canvas {
+	for col := 0; col < c.cols; col++ {
+		if col%4 >= 2 {
+			for row := 0; row < c.rows; row++ {
+				c.cells[row*c.cols+col] = 0
+			}
+		}
 	}
 	return c
 }
